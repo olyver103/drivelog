@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DriveLog – calculation tests</title>
+  <style>
+    body { font: 15px/1.4 -apple-system, system-ui, sans-serif; padding: 16px; }
+    .ok { color: #1a7f37; } .fail { color: #cf222e; font-weight: 600; }
+    #summary { font-size: 20px; font-weight: 700; margin-bottom: 12px; }
+  </style>
+</head>
+<body>
+  <div id="summary">Running…</div>
+  <ol id="out"></ol>
+  <script type="module">
+    import { buildSegments, avgConsumption, costPerKm, fuelStats, tripStats, habitStats, currentOdometer, previousOdometer, dashboardKpis } from '../js/services/stats.js';
+    import { computeThird, matchPlace } from '../js/services/data.js';
+    import { parseNum, round, haversine } from '../js/util.js';
+
+    const out = document.getElementById('out');
+    let pass = 0, fail = 0;
+    const near = (a, b, eps = 1e-6) => Math.abs(a - b) < eps;
+    function t(name, cond, detail = '') {
+      const li = document.createElement('li');
+      li.className = cond ? 'ok' : 'fail';
+      li.textContent = `${cond ? '✓' : '✗'} ${name}${!cond && detail ? ' — ' + detail : ''}`;
+      out.appendChild(li);
+      cond ? pass++ : fail++;
+    }
+
+    // --- parseNum / round
+    t('parseNum comma', parseNum('1,659') === 1.659);
+    t('parseNum spaces', parseNum('124 010') === 124010);
+    t('parseNum empty → null', parseNum('') === null);
+    t('parseNum invalid → null', parseNum('abc') === null);
+    t('round 2', round(70.185, 2) === 70.19);
+
+    // --- price triad (FR-4)
+    t('triad total', computeThird({ liters: 42.31, ppl: 1.659, total: null }, ['liters', 'ppl']).value === 70.19);
+    t('triad ppl', computeThird({ liters: 40, ppl: null, total: 66.36 }, ['liters', 'total']).value === 1.659);
+    t('triad liters', computeThird({ liters: null, ppl: 1.5, total: 60 }, ['ppl', 'total']).value === 40);
+    t('triad needs two', computeThird({ liters: 40, ppl: null, total: null }, ['liters']) === null);
+    t('triad uses most recent two', computeThird({ liters: 40, ppl: 2, total: 50 }, ['total', 'liters', 'ppl']).key === 'total');
+
+    // --- segments (spec §7.1)
+    const F = (id, odo, liters, full = true, extra = {}) => ({ id, odometerKm: odo, liters, totalPrice: liters * 1.6, fullTank: full, dateTime: new Date(2026, 0, odo / 100).toISOString(), ...extra });
+    let segs = buildSegments([F('a', 1000, 40)]);
+    t('single fuel-up → no segment', segs.length === 0);
+
+    segs = buildSegments([F('a', 1000, 40), F('b', 1600, 36)]);
+    t('full→full segment', segs.length === 1 && near(segs[0].lPer100, 6));
+
+    segs = buildSegments([F('a', 1000, 40), F('p', 1300, 15, false), F('b', 1600, 21)]);
+    t('partial adds liters', segs.length === 1 && near(segs[0].liters, 36) && near(segs[0].lPer100, 6));
+
+    segs = buildSegments([F('a', 1000, 40), F('b', 1600, 36, true, { missedPrevious: true }), F('c', 2100, 35)]);
+    t('missed breaks segment', segs.length === 1 && segs[0].fromOdo === 1600 && near(segs[0].lPer100, 7));
+
+    segs = buildSegments([F('b', 1600, 36), F('a', 1000, 40), F('c', 2100, 30)]);
+    t('unsorted input sorted by odometer', segs.length === 2 && segs[0].toOdo === 1600);
+    t('avg = Σl/Σkm (not avg of avgs)', near(avgConsumption(segs), (36 + 30) / 1100 * 100));
+    t('cost per km', near(costPerKm(segs), (66 * 1.6) / 1100));
+    t('avgConsumption empty → null', avgConsumption([]) === null);
+
+    // --- odometer
+    const car = { initialOdometerKm: 900, createdAt: '2025-01-01T00:00:00+01:00' };
+    const trips = [{ id: 't1', status: 'done', startTime: '2026-01-05T08:00:00+01:00', endTime: '2026-01-05T08:30:00+01:00', startOdometerKm: 1600, endOdometerKm: 1700, distanceKm: 100 }];
+    t('current odometer max', currentOdometer(car, [F('a', 1000, 40)], trips) === 1700);
+    t('previous odometer before date', previousOdometer(car, [], trips, '2026-01-06T00:00:00+01:00') === 1700);
+    t('previous odometer excludes self', previousOdometer(car, [], trips, '2026-01-06T00:00:00+01:00', 't1') === 900);
+
+    // --- trip / habit stats
+    const now = new Date('2026-02-01T12:00:00+01:00');
+    const mk = (id, start, km, from, to) => ({ id, status: 'done', startTime: start, endTime: new Date(new Date(start).getTime() + 20 * 60000).toISOString(), distanceKm: km, from, to });
+    const tl = [
+      mk('1', '2026-01-26T07:30:00+01:00', 12, 'Domov', 'Práca'),   // Mon
+      mk('2', '2026-01-26T17:30:00+01:00', 12, 'Práca', 'Domov'),
+      mk('3', '2026-01-27T07:30:00+01:00', 12, 'Domov', 'Práca'),
+      mk('4', '2026-01-31T10:00:00+01:00', 3, 'Domov', 'Obchod'),   // Sat
+    ];
+    const label = (tr, w) => (w === 'start' ? tr.from : tr.to);
+    const ts1 = tripStats(tl, '30', label, now);
+    t('trip count', ts1.count === 4);
+    t('trip total km', ts1.totalKm === 39);
+    t('top route', ts1.topRoutes[0].from === 'Domov' && ts1.topRoutes[0].to === 'Práca' && ts1.topRoutes[0].count === 2);
+    t('top destination', ts1.topDestinations[0][0] === 'Práca');
+    const hs = habitStats(tl, '30', now);
+    t('weekday counts Mon=2', hs.byWeekday[0] === 2 && hs.byWeekday[5] === 1);
+    t('short share 25 %', near(hs.shortShare, 0.25));
+    t('weekend km', hs.weekendKm === 3 && hs.weekdayKm === 36);
+    t('avg duration 20 min', near(hs.avgDurMs, 20 * 60000));
+    t('period filter excludes old', tripStats(tl, '30', label, new Date('2026-06-01')).count === 0);
+
+    // --- fuel stats
+    const fuel = [
+      { id: 'a', dateTime: '2026-01-02T10:00:00+01:00', odometerKm: 1000, liters: 40, pricePerLiter: 1.6, totalPrice: 64, fullTank: true, station: 'OMV' },
+      { id: 'b', dateTime: '2026-01-12T10:00:00+01:00', odometerKm: 1600, liters: 36, pricePerLiter: 1.7, totalPrice: 61.2, fullTank: true, station: 'omv ' },
+    ];
+    const fs = fuelStats(fuel, 'all', now);
+    t('fuel totals', near(fs.totalCost, 125.2) && near(fs.totalLiters, 76));
+    t('weighted avg price', near(fs.avgPpl, 125.2 / 76));
+    t('km & days between', fs.avgKmBetween === 600 && near(fs.avgDaysBetween, 10));
+    t('stations merged case-insensitive', fs.topStations.length === 1 && fs.topStations[0].count === 2);
+    t('monthly spend', fs.monthlySpend.length === 1 && near(fs.monthlySpend[0][1], 125.2));
+
+    // --- dashboard
+    const k = dashboardKpis({ car, fuelups: fuel, trips: [] }, new Date('2026-01-20T12:00:00+01:00'));
+    t('kpi last consumption', near(k.lastCons, 6));
+    t('kpi km this month', k.kmThisMonth === 700);
+    t('kpi fuel this month', near(k.fuelThisMonth, 125.2));
+
+    // --- place matching (FR-17)
+    const places = [{ id: 'h', name: 'Domov', lat: 48.1486, lon: 17.1077, radiusM: 150 }, { id: 'w', name: 'Práca', lat: 48.1702, lon: 17.134, radiusM: 150 }];
+    t('haversine ~3.09 km', Math.abs(haversine(places[0], places[1]) - 3094) < 10);
+    t('match inside radius', matchPlace({ lat: 48.1490, lon: 17.1080, accuracyM: 10 }, places)?.id === 'h');
+    t('no match outside', matchPlace({ lat: 48.16, lon: 17.12, accuracyM: 10 }, places) === null);
+    t('null point → null', matchPlace(null, places) === null);
+
+    document.getElementById('summary').textContent = fail ? `${fail} FAILED, ${pass} passed` : `All ${pass} tests passed`;
+    document.getElementById('summary').className = fail ? 'fail' : 'ok';
+    window.__result = { pass, fail };
+  </script>
+</body>
+</html>
