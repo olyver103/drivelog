@@ -1,6 +1,6 @@
 // Service worker: precache app files, cache-first, offline (design §9).
 // When you change any app file, bump CACHE_VERSION (and APP_VERSION in js/version.js).
-const CACHE_VERSION = 'drivelog-v1.0.0';
+const CACHE_VERSION = 'drivelog-v1.0.1';
 
 const ASSETS = [
   './',
@@ -52,7 +52,13 @@ self.addEventListener('fetch', event => {
   event.respondWith((async () => {
     const cache = await caches.open(CACHE_VERSION);
     if (req.mode === 'navigate') {
-      return (await cache.match('./index.html')) || fetch(req);
+      // Only the app itself falls back to the cached shell; other pages (e.g. tests/) load normally.
+      const scope = new URL(self.registration.scope).pathname;
+      const path = new URL(req.url).pathname;
+      if (path === scope || path === scope + 'index.html') {
+        return (await cache.match('./index.html')) || fetch(req);
+      }
+      return fetch(req);
     }
     const hit = await cache.match(req, { ignoreSearch: true });
     return hit || fetch(req);
