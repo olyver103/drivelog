@@ -1,4 +1,5 @@
 [README.md](https://github.com/user-attachments/files/35765419/README.md)
+# Author: Oliver Šefčík
 # DriveLog 🚗⛽
 
 **A personal trip and fuel log for one car, built as an iPhone web app.**
